@@ -48,13 +48,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.inputs.ref || 'main' }}
-          FORCE: ${{ github.event.inputs.force || 'false' }}
+          FORCE: ${{ github.event_name == 'push' || github.event.inputs.force == 'true' }}
         run: |
           sha=$(gh api "repos/${UPSTREAM}/commits/${REF}" --jq .sha)
           short=${sha:0:7}
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "short=$short" >> "$GITHUB_OUTPUT"
-          if [ "$FORCE" != "true" ] && gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName' | grep -q -- "-${short}$"; then
+          if [ "$FORCE" != "true" ] && gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName' | grep -Eq -- "-${short}(\.[0-9]+)?$"; then
             echo "Upstream ${short} already released, skipping."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
@@ -74,21 +74,26 @@ jobs:
           df -h /
 
       - name: Checkout repo (for scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: self
 
       - name: Checkout upstream Cal.diy
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ needs.check.outputs.sha }}
           path: app
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      # Cal.diy's embed build calls `npx shx`; install it up front instead of on the fly
+      - name: Install build tools
+        run: npm install --global shx@0.4.0
 
       - name: Install dependencies
         working-directory: app
@@ -166,6 +171,8 @@ jobs:
           TAG: ${{ steps.pkg.outputs.tag }}
         run: |
           cd self
+          # A forced rebuild of an already released upstream commit gets a unique tag
+          if gh release view "$TAG" >/dev/null 2>&1; then TAG="${TAG}.${GITHUB_RUN_NUMBER}"; fi
           gh release create "$TAG" ../dist/* \
             --title "Cal.diy ${TAG#caldiy-}" \
             --notes "Native build of [${UPSTREAM}@${{ needs.check.outputs.short }}](https://github.com/${UPSTREAM}/commit/${{ needs.check.outputs.sha }}) (web app + API v2, Node.js ${NODE_VERSION}). Used by \`ct/caldiy.sh\`." \
