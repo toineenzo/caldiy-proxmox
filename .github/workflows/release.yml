@@ -1,0 +1,172 @@
+name: Build Cal.diy release
+
+# Builds Cal.diy (web app + API v2) natively once and publishes it as a
+# GitHub release asset, so the LXC install script never has to compile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of calcom/cal.diy to build"
+        required: false
+        default: "main"
+      force:
+        description: "Build even if this upstream commit was already released"
+        type: boolean
+        default: false
+  schedule:
+    # Weekly check for new upstream commits (Monday 04:23 UTC)
+    - cron: "23 4 * * 1"
+  push:
+    branches: [main]
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: calcom/cal.diy
+  NODE_VERSION: "22"
+  # Placeholders baked into the web build; the install/update script replaces
+  # them with the real URLs (same mechanism Cal.diy uses for its Docker image).
+  WEBAPP_URL_PLACEHOLDER: http://NEXT_PUBLIC_WEBAPP_URL_PLACEHOLDER
+  API_V2_URL_PLACEHOLDER: http://NEXT_PUBLIC_API_V2_URL_PLACEHOLDER
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      short: ${{ steps.up.outputs.short }}
+      build: ${{ steps.up.outputs.build }}
+    steps:
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.inputs.ref || 'main' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          sha=$(gh api "repos/${UPSTREAM}/commits/${REF}" --jq .sha)
+          short=${sha:0:7}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName' | grep -q -- "-${short}$"; then
+            echo "Upstream ${short} already released, skipping."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell
+          sudo docker image prune --all --force >/dev/null
+          df -h /
+
+      - name: Checkout repo (for scripts)
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: Checkout upstream Cal.diy
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          path: app
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        working-directory: app
+        env:
+          HUSKY: "0"
+          CI: "true"
+        run: |
+          yarn config set httpTimeout 1200000
+          yarn install
+
+      - name: Build web app
+        working-directory: app
+        env:
+          NODE_ENV: production
+          NODE_OPTIONS: --max-old-space-size=7168
+          BUILD_STANDALONE: "true"
+          NEXT_PUBLIC_WEBAPP_URL: ${{ env.WEBAPP_URL_PLACEHOLDER }}
+          NEXT_PUBLIC_API_V2_URL: ${{ env.API_V2_URL_PLACEHOLDER }}
+          NEXT_PUBLIC_LICENSE_CONSENT: agree
+          CALCOM_TELEMETRY_DISABLED: "1"
+          NEXTAUTH_SECRET: build-only-secret
+          CALENDSO_ENCRYPTION_KEY: build-only-secret
+          DATABASE_URL: postgresql://build:build@localhost:5432/build
+          DATABASE_DIRECT_URL: postgresql://build:build@localhost:5432/build
+        run: |
+          yarn workspace @calcom/trpc run build
+          yarn --cwd packages/embeds/embed-core workspace @calcom/embed-core run build
+          yarn --cwd apps/web workspace @calcom/web run copy-app-store-static
+          yarn --cwd apps/web workspace @calcom/web run build
+
+      - name: Build API v2
+        working-directory: app
+        env:
+          NODE_ENV: production
+          NODE_OPTIONS: --max-old-space-size=7168
+          DATABASE_URL: postgresql://build:build@localhost:5432/build
+          DATABASE_DIRECT_URL: postgresql://build:build@localhost:5432/build
+        run: |
+          yarn workspace @calcom/api-v2 run generate-schemas
+          yarn workspace @calcom/api-v2 run build:docker
+          yarn workspace @calcom/api-v2 run build
+          test -f apps/api/v2/dist/apps/api/v2/src/main.js
+
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          cd app
+          rm -rf .git .github node_modules/.cache .yarn/cache apps/web/.next/cache
+          cat > CALDIY_BUILD <<EOF
+          UPSTREAM=${UPSTREAM}
+          UPSTREAM_SHA=${{ needs.check.outputs.sha }}
+          NODE_MAJOR=${NODE_VERSION}
+          BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          BUILT_WEBAPP_URL=${WEBAPP_URL_PLACEHOLDER}
+          BUILT_API_V2_URL=${API_V2_URL_PLACEHOLDER}
+          EOF
+          cd ..
+          mkdir -p dist
+          tar -C app -cf - . | zstd -T0 -15 -o dist/caldiy-app.tar.zst
+          ls -lh dist/
+          # GitHub release assets are limited to 2 GiB each
+          size=$(stat -c %s dist/caldiy-app.tar.zst)
+          if [ "$size" -gt 1900000000 ]; then
+            split -b 1900M -d -a 2 dist/caldiy-app.tar.zst dist/caldiy-app.tar.zst.part
+            rm dist/caldiy-app.tar.zst
+          fi
+          (cd dist && sha256sum caldiy-app.tar.zst* > SHA256SUMS)
+          cp app/CALDIY_BUILD dist/CALDIY_BUILD
+          echo "tag=caldiy-$(date -u +%Y%m%d)-${{ needs.check.outputs.short }}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+        run: |
+          cd self
+          gh release create "$TAG" ../dist/* \
+            --title "Cal.diy ${TAG#caldiy-}" \
+            --notes "Native build of [${UPSTREAM}@${{ needs.check.outputs.short }}](https://github.com/${UPSTREAM}/commit/${{ needs.check.outputs.sha }}) (web app + API v2, Node.js ${NODE_VERSION}). Used by \`ct/caldiy.sh\`." \
+            --latest

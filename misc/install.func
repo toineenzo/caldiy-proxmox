@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 toineenzo
+# License: MIT | https://github.com/toineenzo/caldiy-proxmox
+#
+# Helpers used inside the Cal.diy LXC (by the install script and by `update`).
+# Styled after the community-scripts.org helpers.
+
+CALDIY_REPO="${CALDIY_REPO:-toineenzo/caldiy-proxmox}"
+CALDIY_REPO_RAW="${CALDIY_REPO_RAW:-https://raw.githubusercontent.com/${CALDIY_REPO}/main}"
+CALDIY_DIR="/opt/caldiy"
+CALDIY_APP="${CALDIY_DIR}/app"
+CALDIY_ENV="${CALDIY_DIR}/.env"
+CALDIY_USER="caldiy"
+CALDIY_LOG="${CALDIY_LOG:-/var/log/caldiy-install.log}"
+CALDIY_WEB_PORT="${CALDIY_WEB_PORT:-3000}"
+CALDIY_API_PORT="${CALDIY_API_PORT:-5555}"
+
+# ---------------------------------------------------------------- output
+color() {
+  YW=$'\033[33m'; GN=$'\033[1;92m'; RD=$'\033[01;31m'; BL=$'\033[36m'
+  CL=$'\033[m'; BOLD=$'\033[1m'; TAB="  "
+  CM="${TAB}✔️${TAB}${CL}"; CROSS="${TAB}✖️${TAB}${CL}"; INFO="${TAB}💡${TAB}${CL}"
+  HOLD=" "
+}
+color
+
+SPINNER_PID=""
+spinner() {
+  local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏') i=0
+  while true; do printf "\r ${YW}%s${CL} %s" "${frames[i++ % 10]}" "$1"; sleep 0.1; done
+}
+stop_spinner() {
+  if [[ -n "$SPINNER_PID" ]] && kill -0 "$SPINNER_PID" 2>/dev/null; then
+    kill "$SPINNER_PID" 2>/dev/null; wait "$SPINNER_PID" 2>/dev/null || true
+  fi
+  SPINNER_PID=""; printf "\r\033[K"
+}
+msg_info() {
+  stop_spinner
+  if [[ "${VERBOSE:-no}" == "yes" || ! -t 1 ]]; then echo -e " ${HOLD}${YW}$1...${CL}"; return; fi
+  spinner "$1" & SPINNER_PID=$!
+}
+msg_ok()    { stop_spinner; echo -e "${CM}${GN}$1${CL}"; }
+msg_warn()  { stop_spinner; echo -e "${INFO}${YW}$1${CL}"; }
+msg_error() { stop_spinner; echo -e "${CROSS}${RD}$1${CL}"; }
+
+# Run a command quietly (output to the log) unless VERBOSE=yes
+silent() {
+  if [[ "${VERBOSE:-no}" == "yes" ]]; then "$@"; return; fi
+  "$@" >>"$CALDIY_LOG" 2>&1
+}
+STD="silent"
+
+catch_errors() {
+  set -Eeuo pipefail
+  trap 'caldiy_error_handler $LINENO "$BASH_COMMAND" $?' ERR
+}
+caldiy_error_handler() {
+  stop_spinner
+  echo -e "\n${CROSS}${RD}Error (exit $3) on line $1: ${YW}$2${CL}"
+  if [[ -s "$CALDIY_LOG" && "${VERBOSE:-no}" != "yes" ]]; then
+    echo -e "${INFO}${YW}Last lines of ${CALDIY_LOG}:${CL}"
+    tail -n 20 "$CALDIY_LOG" | sed 's/^/    /'
+  fi
+  exit "$3"
+}
+
+# ---------------------------------------------------------------- base OS
+setting_up_container() {
+  msg_info "Setting up container OS"
+  for _ in $(seq 1 30); do getent hosts deb.debian.org >/dev/null 2>&1 && break; sleep 2; done
+  getent hosts deb.debian.org >/dev/null 2>&1 || { msg_error "No network/DNS in the container"; exit 1; }
+  rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED
+  systemctl disable -q --now systemd-networkd-wait-online.service 2>/dev/null || true
+  msg_ok "Set up container OS"
+}
+
+update_os() {
+  msg_info "Updating container OS"
+  export DEBIAN_FRONTEND=noninteractive
+  $STD apt-get update
+  $STD apt-get -o Dpkg::Options::="--force-confold" -y dist-upgrade
+  msg_ok "Updated container OS"
+}
+
+motd_ssh() {
+  cat >/etc/profile.d/00_caldiy-details.sh <<EOF
+echo ""
+echo -e "  Cal.diy LXC  |  https://github.com/${CALDIY_REPO}"
+echo -e "  Web app:  \$(grep -m1 '^NEXT_PUBLIC_WEBAPP_URL=' ${CALDIY_ENV} 2>/dev/null | cut -d= -f2-)"
+echo -e "  API v2:   \$(grep -m1 '^NEXT_PUBLIC_API_V2_URL=' ${CALDIY_ENV} 2>/dev/null | cut -d= -f2-)"
+echo -e "  Version:  \$(cat ${CALDIY_DIR}/version 2>/dev/null)"
+echo -e "  Commands: update | caldiy-restore <dump.sql[.gz]> | caldiy-apply-urls"
+echo ""
+EOF
+  chmod -x /etc/update-motd.d/* 2>/dev/null || true
+}
+
+customize() {
+  # Same convenience as community-scripts: autologin on the console and an `update` command
+  mkdir -p /etc/systemd/system/container-getty@1.service.d
+  cat >/etc/systemd/system/container-getty@1.service.d/override.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud tty%I 115200,38400,9600 $TERM
+EOF
+  systemctl daemon-reload
+  cat >/usr/bin/update <<EOF
+#!/usr/bin/env bash
+bash -c "\$(curl -fsSL ${CALDIY_REPO_RAW}/ct/caldiy.sh)"
+EOF
+  chmod +x /usr/bin/update
+}
+
+cleanup_lxc() {
+  msg_info "Cleaning up"
+  $STD apt-get -y autoremove
+  $STD apt-get -y autoclean
+  rm -rf /tmp/caldiy-* 2>/dev/null || true
+  msg_ok "Cleaned up"
+}
+
+# ---------------------------------------------------------------- Cal.diy
+# Installs Node.js <major> from NodeSource (Cal.diy builds are tied to a Node major)
+caldiy_setup_node() {
+  local major="$1" current=""
+  command -v node >/dev/null 2>&1 && current="$(node -v | sed -E 's/^v([0-9]+).*/\1/')"
+  [[ "$current" == "$major" ]] && return 0
+  msg_info "Installing Node.js ${major}"
+  mkdir -p /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${major}.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
+  $STD apt-get update
+  $STD apt-get install -y nodejs
+  msg_ok "Installed Node.js $(node -v)"
+}
+
+# Prints "<tag>" of the release to install (CALDIY_RELEASE or latest)
+caldiy_latest_tag() {
+  if [[ -n "${CALDIY_RELEASE:-}" ]]; then echo "$CALDIY_RELEASE"; return; fi
+  curl -fsSL "https://api.github.com/repos/${CALDIY_REPO}/releases/latest" | jq -r .tag_name
+}
+
+# Downloads, verifies and extracts release <tag> into <dest>
+caldiy_fetch_release() {
+  local tag="$1" dest="$2" tmp base
+  tmp="$(mktemp -d /tmp/caldiy-dl.XXXX)"
+  base="https://github.com/${CALDIY_REPO}/releases/download/${tag}"
+  msg_info "Downloading Cal.diy ${tag} (this can take a few minutes)"
+  curl -fsSL "${base}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+  while read -r _ file; do
+    curl -fsSL --retry 3 "${base}/${file}" -o "${tmp}/${file}"
+  done <"${tmp}/SHA256SUMS"
+  (cd "$tmp" && sha256sum -c --quiet SHA256SUMS)
+  msg_ok "Downloaded Cal.diy ${tag}"
+  msg_info "Extracting Cal.diy"
+  rm -rf "$dest"; mkdir -p "$dest"
+  cat "${tmp}"/caldiy-app.tar.zst* | zstd -d -q | tar -C "$dest" -xf -
+  rm -rf "$tmp"
+  chown -R "${CALDIY_USER}:${CALDIY_USER}" "$dest"
+  msg_ok "Extracted Cal.diy"
+}
+
+# Node major the build in <app dir> expects
+caldiy_build_node_major() {
+  grep -m1 '^NODE_MAJOR=' "$1/CALDIY_BUILD" | cut -d= -f2
+}
+
+# Replaces the URLs baked into the web build with the ones from .env (idempotent)
+caldiy_apply_urls() {
+  "${CALDIY_DIR}/bin/caldiy-apply-urls"
+}
+
+# Runs database migrations and seeds the app store (as the caldiy user)
+caldiy_migrate() {
+  msg_info "Running database migrations"
+  $STD runuser -u "$CALDIY_USER" -- bash -c "set -a; . ${CALDIY_ENV}; set +a; cd ${CALDIY_APP} && \
+    npx --no-install prisma migrate deploy --schema packages/prisma/schema.prisma && \
+    npx --no-install ts-node --transpile-only scripts/seed-app-store.ts"
+  msg_ok "Database is up to date"
+}
+
+caldiy_backup_db() {
+  local f="${CALDIY_DIR}/backups/caldiy-$(date +%F-%H%M)-${1:-manual}.sql.gz"
+  mkdir -p "${CALDIY_DIR}/backups"
+  msg_info "Backing up database"
+  runuser -u postgres -- pg_dump --no-owner -d caldiy | gzip >"$f"
+  ls -1t "${CALDIY_DIR}"/backups/caldiy-*.sql.gz 2>/dev/null | tail -n +8 | xargs -r rm -f
+  msg_ok "Database backup: $f"
+}
+
+caldiy_wait_healthy() {
+  local i
+  for i in $(seq 1 90); do
+    if curl -fsS -o /dev/null "http://127.0.0.1:${CALDIY_WEB_PORT}/auth/login" 2>/dev/null; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
