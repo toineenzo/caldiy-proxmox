@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Replaces the URLs baked into the Cal.diy web build with the ones in /opt/caldiy/.env.
+set -euo pipefail
+APP=/opt/caldiy/app
+env_val() { grep -m1 "^$1=" /opt/caldiy/.env | cut -d= -f2-; }
+build_val() { grep -m1 "^$1=" "$APP/CALDIY_BUILD" | cut -d= -f2-; }
+state="$APP/.caldiy-baked"
+[[ -f "$state" ]] || printf 'WEBAPP=%s\nAPI=%s\n' "$(build_val BUILT_WEBAPP_URL)" "$(build_val BUILT_API_V2_URL)" >"$state"
+replace() { # from to
+  [[ "$1" == "$2" || -z "$1" || -z "$2" ]] && return 0
+  grep -rlF -- "$1" "$APP/apps/web/.next" "$APP/apps/web/public" 2>/dev/null | while read -r f; do
+    sed -i "s|$1|$2|g" "$f"
+  done
+}
+old_web=$(grep -m1 '^WEBAPP=' "$state" | cut -d= -f2-); new_web=$(env_val NEXT_PUBLIC_WEBAPP_URL)
+old_api=$(grep -m1 '^API=' "$state" | cut -d= -f2-);    new_api=$(env_val NEXT_PUBLIC_API_V2_URL)
+replace "$old_api" "$new_api"
+replace "$old_web" "$new_web"
+printf 'WEBAPP=%s\nAPI=%s\n' "$new_web" "$new_api" >"$state"

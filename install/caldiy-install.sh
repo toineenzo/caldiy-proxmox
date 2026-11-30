@@ -92,49 +92,7 @@ chmod 600 "$CALDIY_ENV"
 msg_ok "Created service user and configuration (${CALDIY_ENV})"
 
 # ---------------------------------------------------------------- helper commands
-cat >"${CALDIY_DIR}/bin/caldiy-apply-urls" <<'EOF'
-#!/usr/bin/env bash
-# Replaces the URLs baked into the Cal.diy web build with the ones in /opt/caldiy/.env.
-set -euo pipefail
-APP=/opt/caldiy/app
-env_val() { grep -m1 "^$1=" /opt/caldiy/.env | cut -d= -f2-; }
-build_val() { grep -m1 "^$1=" "$APP/CALDIY_BUILD" | cut -d= -f2-; }
-state="$APP/.caldiy-baked"
-[[ -f "$state" ]] || printf 'WEBAPP=%s\nAPI=%s\n' "$(build_val BUILT_WEBAPP_URL)" "$(build_val BUILT_API_V2_URL)" >"$state"
-replace() { # from to
-  [[ "$1" == "$2" || -z "$1" || -z "$2" ]] && return 0
-  grep -rlF -- "$1" "$APP/apps/web/.next" "$APP/apps/web/public" 2>/dev/null | while read -r f; do
-    sed -i "s|$1|$2|g" "$f"
-  done
-}
-old_web=$(grep -m1 '^WEBAPP=' "$state" | cut -d= -f2-); new_web=$(env_val NEXT_PUBLIC_WEBAPP_URL)
-old_api=$(grep -m1 '^API=' "$state" | cut -d= -f2-);    new_api=$(env_val NEXT_PUBLIC_API_V2_URL)
-replace "$old_api" "$new_api"
-replace "$old_web" "$new_web"
-printf 'WEBAPP=%s\nAPI=%s\n' "$new_web" "$new_api" >"$state"
-EOF
-
-cat >/usr/local/bin/caldiy-restore <<'EOF'
-#!/usr/bin/env bash
-# Restores a pg_dump (plain SQL, optionally .gz) into the Cal.diy database.
-# Usage: caldiy-restore /path/to/dump.sql[.gz]
-set -euo pipefail
-f="${1:-}"; [[ -f "$f" ]] || { echo "Usage: caldiy-restore <dump.sql[.gz]>"; exit 1; }
-read -r -p "This REPLACES the current Cal.diy database with ${f}. Continue? [y/N] " a
-[[ "${a,,}" == "y" ]] || exit 1
-mkdir -p /opt/caldiy/backups
-runuser -u postgres -- pg_dump --no-owner -d caldiy | gzip >"/opt/caldiy/backups/caldiy-$(date +%F-%H%M)-pre-restore.sql.gz"
-systemctl stop caldiy-web caldiy-api
-runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -c "DROP DATABASE caldiy WITH (FORCE);" -c "CREATE DATABASE caldiy OWNER caldiy ENCODING 'UTF8' TEMPLATE template0;"
-if [[ "$f" == *.gz ]]; then zcat "$f"; else cat "$f"; fi | runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d caldiy >/dev/null
-runuser -u postgres -- psql -q -d caldiy -c "REASSIGN OWNED BY postgres TO caldiy;" >/dev/null
-runuser -u caldiy -- bash -c 'set -a; . /opt/caldiy/.env; set +a; cd /opt/caldiy/app && npx --no-install prisma migrate deploy --schema packages/prisma/schema.prisma'
-systemctl start caldiy-api caldiy-web
-echo "Restored. If the dump came from another instance, copy its NEXTAUTH_SECRET and CALENDSO_ENCRYPTION_KEY into /opt/caldiy/.env (otherwise stored calendar credentials cannot be decrypted) and restart: systemctl restart caldiy-web caldiy-api"
-EOF
-chmod +x "${CALDIY_DIR}/bin/caldiy-apply-urls" /usr/local/bin/caldiy-restore
-ln -sf "${CALDIY_DIR}/bin/caldiy-apply-urls" /usr/local/bin/caldiy-apply-urls
-chown -R "${CALDIY_USER}:${CALDIY_USER}" "${CALDIY_DIR}/bin"
+caldiy_install_helpers
 
 # ---------------------------------------------------------------- application
 RELEASE="$(caldiy_latest_tag)"

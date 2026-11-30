@@ -68,6 +68,9 @@ caldiy_error_handler() {
 # ---------------------------------------------------------------- base OS
 setting_up_container() {
   msg_info "Setting up container OS"
+  # The PVE host passes its LANG (e.g. en_US.UTF-8), which a fresh container lacks
+  export LANG=C.UTF-8 LC_ALL=C.UTF-8
+  echo "LANG=C.UTF-8" >/etc/default/locale
   for _ in $(seq 1 30); do getent hosts deb.debian.org >/dev/null 2>&1 && break; sleep 2; done
   getent hosts deb.debian.org >/dev/null 2>&1 || { msg_error "No network/DNS in the container"; exit 1; }
   rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED
@@ -164,6 +167,16 @@ caldiy_fetch_release() {
 # Node major the build in <app dir> expects
 caldiy_build_node_major() {
   grep -m1 '^NODE_MAJOR=' "$1/CALDIY_BUILD" | cut -d= -f2
+}
+
+# Installs/refreshes the helper commands (caldiy-apply-urls, caldiy-restore)
+caldiy_install_helpers() {
+  mkdir -p "${CALDIY_DIR}/bin"
+  curl -fsSL "${CALDIY_REPO_RAW}/misc/bin/caldiy-apply-urls" -o "${CALDIY_DIR}/bin/caldiy-apply-urls"
+  curl -fsSL "${CALDIY_REPO_RAW}/misc/bin/caldiy-restore" -o /usr/local/bin/caldiy-restore
+  chmod 755 "${CALDIY_DIR}/bin/caldiy-apply-urls" /usr/local/bin/caldiy-restore
+  ln -sf "${CALDIY_DIR}/bin/caldiy-apply-urls" /usr/local/bin/caldiy-apply-urls
+  chown -R "${CALDIY_USER}:${CALDIY_USER}" "${CALDIY_DIR}/bin"
 }
 
 # Replaces the URLs baked into the web build with the ones from .env (idempotent)

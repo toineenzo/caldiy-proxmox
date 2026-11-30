@@ -57,6 +57,7 @@ function update_script() {
   mv "${CALDIY_DIR}/app.new" "${CALDIY_APP}"
   msg_ok "Swapped application files (previous version kept in ${CALDIY_DIR}/app.old)"
 
+  caldiy_install_helpers
   caldiy_apply_urls
   caldiy_migrate
 

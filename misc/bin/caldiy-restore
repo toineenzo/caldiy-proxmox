@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Restores a plain pg_dump (optionally .gz) into the Cal.diy database.
+# Usage: caldiy-restore [--yes] /path/to/dump.sql[.gz]
+# Tip: create the dump with `pg_dump --no-owner --no-privileges`.
+set -euo pipefail
+yes=no; [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]] && { yes=yes; shift; }
+f="${1:-}"; [[ -f "$f" ]] || { echo "Usage: caldiy-restore [--yes] <dump.sql[.gz]>"; exit 1; }
+if [[ "$yes" != "yes" ]]; then
+  read -r -p "This REPLACES the current Cal.diy database with ${f}. Continue? [y/N] " a
+  [[ "${a,,}" == "y" ]] || exit 1
+fi
+set -a; . /opt/caldiy/.env; set +a
+mkdir -p /opt/caldiy/backups
+echo "Backing up the current database..."
+runuser -u postgres -- pg_dump --no-owner -d caldiy | gzip >"/opt/caldiy/backups/caldiy-$(date +%F-%H%M)-pre-restore.sql.gz"
+systemctl stop caldiy-web caldiy-api
+echo "Recreating database..."
+runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 \
+  -c "DROP DATABASE IF EXISTS caldiy WITH (FORCE);" \
+  -c "CREATE DATABASE caldiy OWNER caldiy ENCODING 'UTF8' TEMPLATE template0;"
+echo "Restoring ${f} (as user caldiy)..."
+if [[ "$f" == *.gz ]]; then zcat "$f"; else cat "$f"; fi |
+  sed -E '/^(ALTER [A-Z ]+ OWNER TO|GRANT |REVOKE |SET default_table_access_method)/d' |
+  psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" >/dev/null
+echo "Running migrations..."
+runuser -u caldiy -- bash -c 'set -a; . /opt/caldiy/.env; set +a; cd /opt/caldiy/app &&
+  npx --no-install prisma migrate deploy --schema packages/prisma/schema.prisma &&
+  npx --no-install ts-node --transpile-only scripts/seed-app-store.ts' >/dev/null
+systemctl start caldiy-api caldiy-web
+echo "Restored."
+echo "If the dump came from another instance, make sure NEXTAUTH_SECRET and CALENDSO_ENCRYPTION_KEY in"
+echo "/opt/caldiy/.env match the old instance (otherwise calendar/app credentials cannot be decrypted)."
