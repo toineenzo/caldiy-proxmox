@@ -107,7 +107,7 @@ EOF
   systemctl daemon-reload
   cat >/usr/bin/update <<EOF
 #!/usr/bin/env bash
-bash -c "\$(curl -fsSL ${CALDIY_REPO_RAW}/ct/caldiy.sh)"
+bash -c "\$(curl -fsSL https://raw.githubusercontent.com/${CALDIY_REPO}/main/ct/caldiy.sh)"
 EOF
   chmod +x /usr/bin/update
 }

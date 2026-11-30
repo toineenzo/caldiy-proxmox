@@ -162,7 +162,9 @@ build_container() {
 
   msg_info "Updating LXC template list"
   pveam update >/dev/null 2>&1 || true
-  template=$(pveam available -section system | awk -v os="${var_os}-${var_version}-standard" '$2 ~ "^"os {print $2}' | sort -V | tail -1)
+  local arch
+  arch="$(dpkg --print-architecture)"
+  template=$(pveam available -section system | awk -v os="${var_os}-${var_version}-standard" -v arch="_${arch}." '$2 ~ "^"os && index($2, arch) {print $2}' | sort -V | tail -1)
   [[ -n "$template" ]] || { msg_error "No ${var_os} ${var_version} template found"; exit 1; }
   msg_ok "Template ${BL}${template}${CL}"
   if ! pveam list "$tpl_storage" | grep -q "$template"; then

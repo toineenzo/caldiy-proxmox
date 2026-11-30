@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-source <(curl -fsSL https://raw.githubusercontent.com/toineenzo/caldiy-proxmox/main/misc/build.func)
+source <(curl -fsSL "${CALDIY_REPO_RAW:-https://raw.githubusercontent.com/toineenzo/caldiy-proxmox/main}/misc/build.func")
 # Copyright (c) 2026 toineenzo
 # License: MIT | https://github.com/toineenzo/caldiy-proxmox
 # Source: https://github.com/calcom/cal.diy
