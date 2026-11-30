@@ -42,7 +42,7 @@ The update downloads the newest release, backs up the database to `/opt/caldiy/b
 ## Migrating from Cal.com / another instance
 
 ```bash
-caldiy-restore /path/to/dump.sql.gz   # plain pg_dump, optionally gzipped
+caldiy-restore /path/to/dump.sql.gz   # plain pg_dump (--no-owner --no-privileges), optionally gzipped; --yes skips the prompt
 ```
 
 Also copy `NEXTAUTH_SECRET` and `CALENDSO_ENCRYPTION_KEY` from the old instance into `/opt/caldiy/.env`, otherwise stored calendar/app credentials cannot be decrypted.
@@ -55,6 +55,7 @@ Cal.diy has no prebuilt images or binaries, and building it needs ~8 GB RAM. The
 ct/caldiy.sh                 entry point (host) + update logic
 misc/build.func              menus, storage/template selection, LXC creation
 misc/install.func            helpers used inside the container
+misc/bin/                    caldiy-apply-urls, caldiy-restore (installed into the LXC)
 install/caldiy-install.sh    installation inside the container
 .github/workflows/release.yml  native Cal.diy build → GitHub release
 ```
